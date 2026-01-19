@@ -1,0 +1,11 @@
+tonic
+snntorch
+torch
+torchvision
+matplotlib
+numpy
+pandas
+seaborn
+scikit-learn
+ipywidgets
+tqdm
