@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
-"""
-Live Gesture Recognition with Prophesee Event Camera and SNN.
+"""Recognize gestures from a live Prophesee camera or one saved event window."""
 
-Captures events from the Prophesee camera and performs real-time
-gesture recognition using the trained SNN model.
-
-Usage:
-    python3 live_inference.py
-
-Press 'q' to quit.
-"""
-
+import argparse
+import pickle
 import sys
-sys.path.insert(0, '/usr/local/local/lib/python3.10/dist-packages')
+import time
+from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import snntorch as snn
+import torch
+import torch.nn.functional as F
 from snntorch import surrogate, utils
-from metavision_core.event_io import EventsIterator
-from pathlib import Path
-import time
-import cv2
+from torch import nn
+
+if np.__version__.startswith("1."):
+    from numpy.core.multiarray import scalar
+else:
+    from numpy._core.multiarray import scalar
+
+DEFAULT_MODEL = Path(__file__).resolve().parent / "models/best_model.pth"
 
 # Configuration
 CONFIG = {
@@ -33,6 +30,7 @@ CONFIG = {
     'downsample_size': 32,
     'model_input_size': 128,    # DVS128 training resolution
     'buffer_duration_us': 1_500_000,  # 1.5 seconds of events
+    'min_events': 101,
     'prediction_interval': 0.5,  # Predict every 0.5 seconds
     'display_size': 600,  # Display window size
 }
@@ -131,9 +129,7 @@ def events_to_display_frame(events, camera_height, camera_width, display_size):
         return frame
 
     # Subsample if too many events for display
-    if len(events) > 50000:
-        step = len(events) // 50000
-        events = events[::step]
+    events = subsample_events(events, max_events=50000)
 
     # Scale coordinates (vectorized)
     x = (events['x'].astype(np.float32) * (display_size / camera_width)).astype(np.int32)
@@ -157,16 +153,15 @@ def events_to_display_frame(events, camera_height, camera_width, display_size):
     return frame
 
 
-def denoise_events_fast(events, max_events=20000):
+def subsample_events(events, max_events=20000):
     """
-    Fast subsampling for inference speed.
+    Keep at most max_events, sampling uniformly across the whole window.
     """
     if len(events) <= max_events:
         return events
 
-    # Simple uniform subsampling
-    step = len(events) // max_events
-    return events[::step]
+    indices = np.linspace(0, len(events) - 1, max_events, dtype=np.int64)
+    return events[indices]
 
 
 def predict_gesture(net, frames, device):
@@ -195,6 +190,8 @@ def draw_ui(frame, gesture_id, confidence, probs, event_count, fps):
     """
     Draw the UI overlay on the frame.
     """
+    import cv2
+
     display_size = frame.shape[0]
 
     # Semi-transparent overlay for text background
@@ -269,29 +266,88 @@ def draw_ui(frame, gesture_id, confidence, probs, event_count, fps):
     return frame
 
 
-def main():
-    print("=" * 60)
-    print("Live Gesture Recognition with SNN")
-    print("=" * 60)
-
-    # Device
-    device = torch.device('cuda' if torch.cuda.is_available() else
-                          'mps' if torch.backends.mps.is_available() else 'cpu')
-    print(f"Device: {device}")
-
-    # Load model
-    model_path = Path(__file__).parent / "exports/training/best_model.pth"
-    if not model_path.exists():
-        print(f"Error: Model not found at {model_path}")
-        return 1
-
-    print(f"Loading model from {model_path}...")
+def load_model(path, device):
+    # The notebook stored test_acc as a NumPy float64, using NumPy 1.x or 2.x.
+    allowed = [
+        (scalar, "numpy.core.multiarray.scalar"),
+        (scalar, "numpy._core.multiarray.scalar"),
+        np.dtype,
+        np.dtypes.Float64DType,
+    ]
+    with torch.serialization.safe_globals(allowed):
+        checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError("Expected a notebook checkpoint containing model_state_dict.")
     net = build_model(device)
+    net.load_state_dict(checkpoint["model_state_dict"])
+    return net.eval()
 
-    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
-    net.load_state_dict(checkpoint['model_state_dict'])
-    net.eval()
-    print(f"Model loaded (trained accuracy: {checkpoint['test_acc']*100:.1f}%)")
+
+def recent_window(events):
+    return events[events["t"] >= int(events["t"].max()) - CONFIG["buffer_duration_us"]]
+
+
+def classify_window(net, events, height, width, device):
+    frames = events_to_frame(
+        subsample_events(events),
+        height,
+        width,
+        n_time_bins=CONFIG["n_time_bins"],
+        target_size=CONFIG["model_input_size"],
+    )
+    return predict_gesture(net, frames, device)
+
+
+def load_events(path):
+    """Read one chronological event stream and the original sensor dimensions."""
+    recording = np.load(path, allow_pickle=False)
+    if not isinstance(recording, np.lib.npyio.NpzFile):
+        raise TypeError("Expected an NPZ archive.")
+    with recording as data:
+        events = data["events"]
+        height, width = data["height"].item(), data["width"].item()
+    if any(type(n) is not int or n <= 0 for n in (height, width)):
+        raise ValueError("Sensor height and width must be positive integers.")
+    if events.ndim != 1 or not {"x", "y", "t", "p"}.issubset(events.dtype.names or ()):
+        raise ValueError("Expected a 1D event array with fields x, y, t, p.")
+    for field in ("x", "y", "t", "p"):
+        kinds = "iub" if field == "p" else "iu"
+        if events[field].ndim != 1 or events[field].dtype.kind not in kinds:
+            raise ValueError(f"Expected integer values for {field}.")
+    if (
+        np.any(events["x"] < 0)
+        or np.any(events["x"] >= width)
+        or np.any(events["y"] < 0)
+        or np.any(events["y"] >= height)
+    ):
+        raise ValueError("Event coordinates outside sensor bounds.")
+    if not np.isin(events["p"], (0, 1)).all():
+        raise ValueError("Expected polarity 0 or 1.")
+    if np.any(events["t"][1:] < events["t"][:-1]):
+        raise ValueError("Events must be ordered by timestamp.")
+    if not events.size:
+        raise ValueError("Empty event recording.")
+    window = recent_window(events)
+    if len(window) < CONFIG["min_events"]:
+        raise ValueError(
+            f"Need at least {CONFIG['min_events']} events in the last "
+            f"{CONFIG['buffer_duration_us'] / 1e6:g} seconds."
+        )
+    return window, height, width
+
+
+def run_live(net, device):
+    try:
+        import cv2
+        from metavision_core.event_io import EventsIterator
+    except (ImportError, OSError) as exc:
+        print(
+            f"Camera mode requires OpenCV and matching Metavision SDK bindings "
+            f"for Python {sys.version_info.major}.{sys.version_info.minor} ({exc}). "
+            "See README.md or use --events examples/moving_bar.npz.",
+            file=sys.stderr,
+        )
+        return 1
 
     # Connect to camera
     print("\nConnecting to Prophesee camera...")
@@ -299,8 +355,8 @@ def main():
         mv_iterator = EventsIterator(input_path="", delta_t=33000)  # ~30fps chunks
         camera_height, camera_width = mv_iterator.get_size()
         print(f"Camera connected: {camera_width}x{camera_height}")
-    except Exception as e:
-        print(f"Error connecting to camera: {e}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error connecting to camera: {exc}", file=sys.stderr)
         return 1
 
     # Create window
@@ -341,7 +397,7 @@ def main():
                 frame_count = 0
                 last_fps_time = current_time
 
-            # Keep display events fresh (last 50ms for smoother display)
+            # Keep only the most recent display chunks.
             if len(display_events) > 3:
                 display_events = display_events[-3:]  # Keep last 3 chunks only
 
@@ -350,33 +406,12 @@ def main():
                 if event_buffer:
                     all_events = np.concatenate(event_buffer)
 
-                    if len(all_events) > 0:
-                        t_max = all_events['t'].max()
-                        t_min = t_max - CONFIG['buffer_duration_us']
-                        mask = all_events['t'] >= t_min
-                        recent_events = all_events[mask]
-
-                        if len(recent_events) > 100:
-                            # Denoise (fast version)
-                            denoised = denoise_events_fast(recent_events)
-
-                            # Convert to frames
-                            frames = events_to_frame(
-                                denoised,
-                                camera_height,
-                                camera_width,
-                                n_time_bins=CONFIG['n_time_bins'],
-                                target_size=CONFIG['model_input_size']
-                            )
-
-                            # Predict
-                            current_gesture, current_confidence, current_probs = predict_gesture(
-                                net, frames, device
-                            )
-
-                        event_buffer = [recent_events]
-                    else:
-                        event_buffer = []
+                    recent_events = recent_window(all_events)
+                    if len(recent_events) >= CONFIG["min_events"]:
+                        current_gesture, current_confidence, current_probs = classify_window(
+                            net, recent_events, camera_height, camera_width, device
+                        )
+                    event_buffer = [recent_events]
 
                 last_prediction_time = current_time
 
@@ -408,12 +443,62 @@ def main():
 
     except KeyboardInterrupt:
         pass
-
-    cv2.destroyAllWindows()
+    finally:
+        cv2.destroyAllWindows()
     print("\n" + "-" * 60)
     print("Stopped.")
     print("-" * 60)
 
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=DEFAULT_MODEL,
+        help="Notebook checkpoint (default: models/best_model.pth)",
+    )
+    parser.add_argument(
+        "--events",
+        type=Path,
+        help="Predict once on CPU from an NPZ file, without a camera",
+    )
+    args = parser.parse_args(argv)
+    if not args.model.is_file():
+        parser.error(f"Model not found: {args.model}")
+    if args.events is not None:
+        device = torch.device("cpu")
+        torch.set_num_threads(1)
+    else:
+        device = torch.device(
+            "cuda"
+            if torch.cuda.is_available()
+            else "mps"
+            if torch.backends.mps.is_available()
+            else "cpu"
+        )
+    try:
+        net = load_model(args.model, device)
+    except (
+        OSError,
+        RuntimeError,
+        KeyError,
+        ValueError,
+        pickle.UnpicklingError,
+        EOFError,
+    ) as exc:
+        parser.error(f"Cannot load model {args.model}: {exc}")
+    if args.events is None:
+        return run_live(net, device)
+    try:
+        events, height, width = load_events(args.events)
+    except (OSError, ValueError, KeyError, TypeError, BadZipFile, EOFError) as exc:
+        parser.error(f"Cannot read events from {args.events}: {exc}")
+    prediction, score, _ = classify_window(net, events, height, width, device)
+    print(f"{len(events)} events | {width}x{height} | {device}")
+    print(f"Prediction: {GESTURE_NAMES[prediction]} (softmax: {score:.2%})")
     return 0
 
 
