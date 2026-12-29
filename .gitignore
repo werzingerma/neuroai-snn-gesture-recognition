@@ -1,6 +1,7 @@
 # Data & Cache (zu gross fuer Git)
 data/
 cache/
+exports/
 
 # Python
 __pycache__/

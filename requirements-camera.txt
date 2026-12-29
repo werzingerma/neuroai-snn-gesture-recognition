@@ -1,0 +1,5 @@
+-r requirements-inference.txt
+# Also install the Metavision SDK with matching Python bindings (see README).
+opencv-python>=4.10 ; python_version >= "3.10"
+opencv-python==4.11.0.86 ; python_version == "3.9"
+h5py
